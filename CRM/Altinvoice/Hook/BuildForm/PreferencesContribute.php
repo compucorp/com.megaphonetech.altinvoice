@@ -42,7 +42,7 @@ class CRM_Altinvoice_Hook_BuildForm_PreferencesContribute {
    */
   private function addTemplates() {
     $templatePath = CRM_Altinvoice_ExtensionUtil::path() . '/templates';
-    CRM_Core_Region::instance('page-body')->add([
+    CRM_Core_Region::instance('form-bottom')->add([
       'template' => "{$templatePath}/CRM/Altinvoice/Form/Settings/IncludeLinkOnEmails.tpl"
     ]);
   }

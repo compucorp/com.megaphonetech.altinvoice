@@ -5,62 +5,107 @@ use CRM_Altinvoice_ExtensionUtil as E;
 
 
 function altinvoice_civicrm_alterMailParams(&$params, $context) {
-  if ($context == 'singleEmail' && $params['valueName'] == 'contribution_invoice_receipt') {
-    // Get relationship types that get an alternate invoice.
-    $invoiceCustomFieldId = civicrm_api3('CustomField', 'getvalue', [
-      'name' => 'invoice_relationship',
-      'return' => 'id',
-    ]);
-    $result = civicrm_api3('RelationshipType', 'get', [
-      'return' => ["id"],
-      'custom_' . $invoiceCustomFieldId => 1,
-      'is_active' => 1,
-    ])['values'];
-    $relTypes = array_keys($result);
-    if ($relTypes) {
-      // Get the related contacts in one direction
-      $contacts1 = civicrm_api3('Relationship', 'get', [
-        'sequential' => 1,
-        'return' => ["contact_id_b"],
-        'contact_id_a' => $params['contactId'],
-        'relationship_type_id' => ['IN' => $relTypes],
-      ])['values'];
-      $alternateContacts = CRM_Utils_Array::collect('contact_id_b', $contacts1);
-      $contacts2 = civicrm_api3('Relationship', 'get', [
-        'sequential' => 1,
-        'return' => ["contact_id_a"],
-        'contact_id_b' => $params['contactId'],
-        'relationship_type_id' => ['IN' => $relTypes],
-      ])['values'];
-      $alternateContacts = array_merge($alternateContacts, CRM_Utils_Array::collect('contact_id_a', $contacts2));
-      // NOTE: This gets primary, not billing emails - but so does core.  See CRM-17784.
-      if ($alternateContacts) {
-        $altEmailRecords = civicrm_api3('Email', 'get', [
-          'sequential' => 1,
-          'return' => ["email"],
-          'contact_id' => ['IN' => $alternateContacts],
-          'is_primary' => 1,
-        ])['values'];
-        $altEmails = CRM_Utils_Array::collect('email', $altEmailRecords);
-        $altEmails = rtrim(implode(',', $altEmails), ',');
-        $params['cc'] = $altEmails;
-      }
-    }
+  $workflow = $params['workflow'] ?? $params['valueName'] ?? NULL;
+  $isInvoice = $workflow == 'contribution_invoice_receipt';
+  $isCreditNote = !empty($params['tokenContext']['creditNoteId']);
+  // Some senders leave contactId empty but set tokenContext.contactId
+  // (e.g. Invoice Helper on the 4.2 line).
+  $contactId = $params['contactId'] ?? $params['tokenContext']['contactId'] ?? NULL;
 
-    // Hack in a link to the invoice ID, if the altinvoice_include_link_to_pay setting is on.
-    $isLinkFlagSet = Civi::settings()->get('altinvoice_include_link_to_pay');
-    if ($context == 'singleEmail' && $params['valueName'] == 'contribution_invoice_receipt' && $isLinkFlagSet) {
-      $checksum = CRM_Contact_BAO_Contact_Utils::generateChecksum($params['contactId']);
-      $urlParams = [
-        'reset' => 1,
-        'id' => $params['contactId'],
-        'cs' => $checksum,
-      ];
-      $payUrl = CRM_Utils_System::url('civicrm/user', $urlParams, TRUE);
+  if ($context != 'singleEmail' || !($isInvoice || $isCreditNote) || empty($contactId)) {
+    return;
+  }
+
+  $altEmails = _altinvoice_get_cc_emails((int) $contactId);
+  if ($altEmails) {
+    $params['cc'] = _altinvoice_merge_cc($params['cc'] ?? NULL, $altEmails);
+  }
+
+  // Hack in a link to the invoice ID, if the altinvoice_include_link_to_pay setting is on.
+  if ($isInvoice && Civi::settings()->get('altinvoice_include_link_to_pay')) {
+    $checksum = CRM_Contact_BAO_Contact_Utils::generateChecksum($contactId);
+    $urlParams = [
+      'reset' => 1,
+      'id' => $contactId,
+      'cs' => $checksum,
+    ];
+    $payUrl = CRM_Utils_System::url('civicrm/user', $urlParams, TRUE);
+    // Only extend parts that exist, so an HTML-only email does not gain a
+    // plain-text part holding just the link (and vice versa).
+    if (!empty($params['text'])) {
       $params['text'] .= "\nClick here to pay this invoice: $payUrl";
+    }
+    if (!empty($params['html'])) {
       $params['html'] .= "<p>Click here to <a href='$payUrl'>pay this invoice</a>.</p>";
     }
   }
+}
+
+/**
+ * Appends $emails to an existing Cc header value, skipping any already in it.
+ *
+ * The existing value is kept as is: entries such as "Smith, John" <j@x.org>
+ * contain commas, so splitting on ',' would corrupt the header.
+ *
+ * @param string|null $cc
+ * @param string[] $emails
+ *
+ * @return string
+ */
+function _altinvoice_merge_cc(?string $cc, array $emails): string {
+  $cc = trim($cc ?? '');
+  preg_match_all('/[^\s<>",]+@[^\s<>",]+/', $cc, $matches);
+  $new = array_udiff($emails, $matches[0], 'strcasecmp');
+  return implode(', ', array_filter([$cc, implode(', ', $new)]));
+}
+
+/**
+ * Primary emails of contacts related to $contactId through an active
+ * relationship whose type has "CC invoice emails to this relationship" = Yes.
+ *
+ * @param int $contactId
+ *
+ * @return string[]
+ */
+function _altinvoice_get_cc_emails(int $contactId): array {
+  $relTypes = \Civi\Api4\RelationshipType::get(FALSE)
+    ->addSelect('id')
+    ->addWhere('is_active', '=', TRUE)
+    ->addWhere('altinvoice.invoice_relationship', '=', TRUE)
+    ->execute()
+    ->column('id');
+  if (!$relTypes) {
+    return [];
+  }
+
+  $today = CRM_Utils_Time::date('Y-m-d');
+  $relatedContacts = \Civi\Api4\RelationshipCache::get(FALSE)
+    ->addSelect('far_contact_id')
+    ->addWhere('near_contact_id', '=', $contactId)
+    ->addWhere('relationship_type_id', 'IN', $relTypes)
+    ->addWhere('is_active', '=', TRUE)
+    ->addClause('OR', ['start_date', 'IS NULL'], ['start_date', '<=', $today])
+    ->addClause('OR', ['end_date', 'IS NULL'], ['end_date', '>=', $today])
+    ->execute()
+    ->column('far_contact_id');
+  $relatedContacts = array_diff(array_unique($relatedContacts), [$contactId]);
+  if (!$relatedContacts) {
+    return [];
+  }
+
+  // NOTE: This gets primary, not billing emails - but so does core.  See CRM-17784.
+  $emails = \Civi\Api4\Email::get(FALSE)
+    ->addSelect('email')
+    ->addWhere('contact_id', 'IN', $relatedContacts)
+    ->addWhere('is_primary', '=', TRUE)
+    ->addWhere('contact_id.is_deleted', '=', FALSE)
+    ->addWhere('contact_id.is_deceased', '=', FALSE)
+    ->addWhere('contact_id.do_not_email', '=', FALSE)
+    ->addWhere('on_hold', '=', 0)
+    ->execute()
+    ->column('email');
+
+  return array_values(array_unique(array_filter($emails)));
 }
 
 /**

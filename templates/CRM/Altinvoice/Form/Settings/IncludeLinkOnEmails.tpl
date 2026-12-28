@@ -10,7 +10,7 @@
 <script type="text/javascript">
   {literal}
   CRM.$(function($) {
-    var target = $('.crm-preferences-form-block-invoice_is_email_pdf, .crm-preferences-form-block-is_email_pdf').first();
+    var target = $('.crm-setting-form-block-invoice_is_email_pdf').first();
     if (target.length) {
       $('#include_link_to_pay').insertAfter(target);
       $('#altinvoice_settings').remove();
